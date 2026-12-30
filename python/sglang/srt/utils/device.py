@@ -780,8 +780,10 @@ def get_dispatch_device_backend():
         dispatch_key = "XPU"
     elif is_npu():
         dispatch_key = "NPU"
+    elif is_mlu():
+        dispatch_key = "MLU"
     else:
-        raise RuntimeError("No supported accelerator (CUDA/XPU) available")
+        raise RuntimeError("No supported accelerator (CUDA/XPU/NPU/MLU) available")
     return dispatch_key
 
 
@@ -797,6 +799,8 @@ def get_device_module():
         return torch.xpu
     if is_musa():
         return torch.musa
+    if is_mlu():
+        return torch.mlu
     # From torch 2.14, a bare torch.get_device_module() is torch.cuda on a CUDA wheel
     # even with no usable device; require an available accelerator instead.
     accelerator = torch.accelerator.current_accelerator(check_available=True)

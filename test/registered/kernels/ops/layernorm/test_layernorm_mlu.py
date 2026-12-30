@@ -216,8 +216,85 @@ class TestRMSNormMLU(CustomTestCase):
                         actual, norm.forward_native(x, *args), rtol=0, atol=0
                     )
             with envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(True):
-                with self.assertRaisesRegex(NotImplementedError, "Deterministic"):
-                    norm.forward_mlu(x)
+                with patch.object(
+                    torch_mlu_ops,
+                    "fused_rms_norm",
+                    wraps=torch_mlu_ops.fused_rms_norm,
+                ) as op:
+                    actual = norm.forward_mlu(x)
+                op.assert_not_called()
+                tol = 1e-5 if x.dtype == torch.float32 else 0.03
+                torch.testing.assert_close(
+                    actual, norm.forward_native(x), rtol=tol, atol=tol
+                )
+
+    def test_batch_invariant_norms(self):
+        from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
+        from sglang.srt.layers.layernorm import RMSNorm
+
+        with set_batch_invariant_mode(True):
+            for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                x = torch.randn(33, 256, device="mlu", dtype=dtype)
+                res = torch.randn_like(x)
+                perm = torch.randperm(33, device="mlu")
+                for norm in (
+                    RMSNorm(256, eps=1e-6).to(device="mlu", dtype=dtype),
+                    GemmaRMSNorm(256, eps=1e-6).to(device="mlu", dtype=dtype),
+                    Gemma3RMSNorm(256, eps=1e-6).to(device="mlu", dtype=dtype),
+                    Gemma4RMSNorm(256, eps=1e-6, scale_shift=1.0).to(
+                        device="mlu", dtype=dtype
+                    ),
+                ):
+                    with self.subTest(cls=type(norm).__name__, dtype=dtype):
+                        with patch.object(
+                            torch_mlu_ops, "fused_rms_norm"
+                        ) as op:
+                            full = norm.forward_mlu(x)
+                            row0 = norm.forward_mlu(x[:1])
+                            permuted = norm.forward_mlu(x[perm])
+                            op.assert_not_called()
+                        self.assertTrue(
+                            torch.equal(
+                                row0.view(torch.uint8), full[:1].view(torch.uint8)
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                permuted.view(torch.uint8),
+                                full[perm].view(torch.uint8),
+                            )
+                        )
+                        if not isinstance(norm, Gemma4RMSNorm):
+                            with patch.object(
+                                torch_mlu_ops, "fused_rms_norm"
+                            ) as op:
+                                full_r, _ = norm.forward_mlu(x, res)
+                                row0_r, _ = norm.forward_mlu(x[:1], res[:1])
+                                op.assert_not_called()
+                            self.assertTrue(
+                                torch.equal(
+                                    row0_r.view(torch.uint8),
+                                    full_r[:1].view(torch.uint8),
+                                )
+                            )
+
+                ln = LayerNorm(256, eps=1e-6, dtype=dtype).to("mlu")
+                with patch.object(torch_mlu_ops, "fused_layer_norm") as op:
+                    full_ln = ln.forward_mlu(x)
+                    row0_ln = ln.forward_mlu(x[:1])
+                    permuted_ln = ln.forward_mlu(x[perm])
+                    op.assert_not_called()
+                self.assertTrue(
+                    torch.equal(
+                        row0_ln.view(torch.uint8), full_ln[:1].view(torch.uint8)
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        permuted_ln.view(torch.uint8),
+                        full_ln[perm].view(torch.uint8),
+                    )
+                )
 
     def test_gemma4_scale_options(self):
         for with_scale, shift in ((True, 0.25), (False, 3.0)):

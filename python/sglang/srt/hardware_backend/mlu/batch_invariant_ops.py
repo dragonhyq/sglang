@@ -1,9 +1,120 @@
 """Batch-invariant operations for MLU."""
 
+from __future__ import annotations
+
+import os
+from typing import Optional, Tuple, Union
+
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
-from torch_mlu.utils.batch_invariant import set_batch_invariant_mode
+
+try:
+    from torch.mlu import (
+        disable_batch_invariant_mode as _torch_mlu_disable_bi,
+        enable_batch_invariant_mode as _torch_mlu_enable_bi,
+        is_batch_invariant_mode_enabled as _torch_mlu_is_bi_enabled,
+        set_batch_invariant_mode,
+    )
+except ImportError:
+    from torch_mlu.utils.batch_invariant import (
+        disable_batch_invariant_mode as _torch_mlu_disable_bi,
+        enable_batch_invariant_mode as _torch_mlu_enable_bi,
+        is_batch_invariant_mode_enabled as _torch_mlu_is_bi_enabled,
+        set_batch_invariant_mode,
+    )
+
+_PREV_MLU_BI_MODE: Optional[bool] = None
+_PREV_MLU_ALLOW_TF32: Optional[bool] = None
+
+
+def enable_mlu_batch_invariant_mode() -> None:
+    """Enable native CNNL/BANG batch-invariant mode in torch_mlu (2.14.1+).
+
+    Uses native CNNL/torch batch-invariant ops (mm, matmul, addmm, linear,
+    softmax, log_softmax, F.rms_norm, F.layer_norm) without ATen Triton swaps.
+    bmm is not overridden yet.
+    """
+    global _PREV_MLU_BI_MODE, _PREV_MLU_ALLOW_TF32
+    _PREV_MLU_BI_MODE = _torch_mlu_is_bi_enabled()
+    _torch_mlu_enable_bi()
+
+    # Disable TF32 matmul override to avoid non-deterministic FP32 rounding.
+    os.environ["TORCH_ALLOW_TF32_CNMATMUL_OVERRIDE"] = "0"
+    if hasattr(torch.backends, "mlu") and hasattr(torch.backends.mlu, "matmul"):
+        _PREV_MLU_ALLOW_TF32 = torch.backends.mlu.matmul.allow_tf32
+        torch.backends.mlu.matmul.allow_tf32 = False
+
+
+def disable_mlu_batch_invariant_mode() -> None:
+    """Restore native torch_mlu batch-invariant mode and TF32 setting."""
+    global _PREV_MLU_BI_MODE, _PREV_MLU_ALLOW_TF32
+    if _PREV_MLU_BI_MODE:
+        _torch_mlu_enable_bi()
+    else:
+        _torch_mlu_disable_bi()
+    _PREV_MLU_BI_MODE = None
+
+    if (
+        _PREV_MLU_ALLOW_TF32 is not None
+        and hasattr(torch.backends, "mlu")
+        and hasattr(torch.backends.mlu, "matmul")
+    ):
+        torch.backends.mlu.matmul.allow_tf32 = _PREV_MLU_ALLOW_TF32
+    _PREV_MLU_ALLOW_TF32 = None
+
+
+def rms_norm(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+    *,
+    residual: Optional[torch.Tensor] = None,
+    post_residual_addition: Optional[torch.Tensor] = None,
+    orig_dtype: Optional[torch.dtype] = None,
+    fp32_residual: bool = False,
+    cast_x_before_out_mul: bool = False,
+    variance_size_override: Optional[int] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """Compute batch-invariant RMSNorm using native torch_mlu F.rms_norm.
+
+    NOTE: Must call ``F.rms_norm`` (patched by torch_mlu to
+    ``torch_mlu::rms_norm_mlu``), NOT ``torch.rms_norm`` which bypasses the
+    MLU BANG batch-invariant kernel for FP32 inputs.
+    """
+    out_dtype = orig_dtype or x.dtype
+    if x.numel() == 0:
+        if residual is not None:
+            if post_residual_addition is not None:
+                residual = residual + post_residual_addition
+            return x, residual
+        return x
+
+    hidden_size = x.shape[-1]
+    if residual is not None:
+        x_f32 = x.to(torch.float32) + residual.to(torch.float32)
+        if post_residual_addition is not None:
+            x_f32 = x_f32 + post_residual_addition.to(torch.float32)
+        residual_out = x_f32.clone() if fp32_residual else x_f32.to(out_dtype)
+        x_in = x_f32
+    else:
+        x_in = x
+
+    if variance_size_override is not None:
+        raise NotImplementedError(
+            "Batch-invariant RMSNorm with variance_size_override is not supported on MLU yet."
+        )
+
+    if cast_x_before_out_mul:
+        normed = F.rms_norm(x_in, (hidden_size,), None, eps).to(out_dtype)
+        out = weight * normed if weight is not None else normed
+    else:
+        out = F.rms_norm(x_in, (hidden_size,), weight, eps).to(out_dtype)
+
+    if residual is None:
+        return out
+    return out, residual_out
 
 
 def softmax(

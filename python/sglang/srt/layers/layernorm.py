@@ -712,13 +712,31 @@ class RMSNorm(BaseFusedOp):
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        # TODO: Add and validate deterministic RMSNorm support on MLU.
         if (
             envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
             or is_batch_invariant_mode_enabled()
         ):
-            raise NotImplementedError(
-                "Deterministic inference is not supported for MLU RMSNorm yet."
+            from sglang.srt.hardware_backend.mlu.batch_invariant_ops import (
+                rms_norm as mlu_batch_invariant_rms_norm,
+            )
+
+            hidden_size = x.shape[-1]
+            if hidden_size != self.hidden_size:
+                raise ValueError(
+                    "Expected hidden_size to be "
+                    f"{self.hidden_size}, but found: {hidden_size}"
+                )
+            weight = self.weight if self.has_weight else None
+            return mlu_batch_invariant_rms_norm(
+                x,
+                weight,
+                self.variance_epsilon,
+                residual=residual,
+                post_residual_addition=post_residual_addition,
+                orig_dtype=self.override_orig_dtype,
+                fp32_residual=self.fp32_residual,
+                cast_x_before_out_mul=self.cast_x_before_out_mul,
+                variance_size_override=self.variance_size_override,
             )
         # Fall back for options, dtypes, and layouts unsupported by the fused kernel.
         if (
@@ -1258,6 +1276,13 @@ class LayerNorm(BaseFusedOp):
             return self.forward_native(x)
 
     def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or is_batch_invariant_mode_enabled()
+        ):
+            # Route to native F.layer_norm (covered by torch_mlu batch-invariant mode)
+            # instead of torch_mlu_ops.fused_layer_norm.
+            return self.forward_native(x)
         weight = self.weight if self.elementwise_affine else None
         bias = self.bias if self.use_bias else None
         if (
@@ -1483,9 +1508,26 @@ class GemmaRMSNorm(BaseFusedOp):
             envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
             or is_batch_invariant_mode_enabled()
         ):
-            raise NotImplementedError(
-                "Deterministic inference is not supported for MLU RMSNorm yet."
-            )
+            if x.numel() == 0:
+                if residual is not None:
+                    if post_residual_addition is not None:
+                        residual = residual + post_residual_addition
+                    return x, residual
+                return x
+            orig_dtype = x.dtype
+            if residual is not None:
+                if post_residual_addition is not None:
+                    residual = residual + post_residual_addition
+                x = x + residual
+                residual = x
+            # Use F.rms_norm (patched by torch_mlu to BANG BI kernel).
+            out = F.rms_norm(
+                x.float(),
+                (x.shape[-1],),
+                1.0 + self.weight.float(),
+                self.variance_epsilon,
+            ).to(orig_dtype)
+            return out if residual is None else (out, residual)
         if (
             x.numel() > 0
             and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -1648,9 +1690,19 @@ class Gemma3RMSNorm(BaseFusedOp):
             envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
             or is_batch_invariant_mode_enabled()
         ):
-            raise NotImplementedError(
-                "Deterministic inference is not supported for MLU RMSNorm yet."
-            )
+            if x.numel() == 0:
+                return x if residual is None else (x, residual)
+            if residual is not None:
+                residual = x + residual
+                x = residual
+            # Use F.rms_norm (patched by torch_mlu to BANG BI kernel).
+            out = F.rms_norm(
+                x.float(),
+                (x.shape[-1],),
+                1.0 + self.weight.float(),
+                self.eps,
+            ).type_as(x)
+            return out if residual is None else (out, residual)
         if (
             x.numel() > 0
             and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -1772,9 +1824,18 @@ class Gemma4RMSNorm(BaseFusedOp):
             envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
             or is_batch_invariant_mode_enabled()
         ):
-            raise NotImplementedError(
-                "Deterministic inference is not supported for MLU RMSNorm yet."
+            if x.numel() == 0:
+                return x
+            weight = (
+                self.weight.float() + self.scale_shift if self.with_scale else None
             )
+            # Use F.rms_norm (patched by torch_mlu to BANG BI kernel).
+            return F.rms_norm(
+                x.float(),
+                (x.shape[-1],),
+                weight,
+                self.eps,
+            ).type_as(x)
         gamma = self.weight if self.with_scale else None
         if (
             x.numel() > 0

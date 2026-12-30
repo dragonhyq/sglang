@@ -11,7 +11,7 @@ import triton.language as tl
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_mlu, is_npu
 from sglang.srt.utils.common import calc_diff
 from sglang.srt.utils.device import (
     get_device_core_count,
@@ -21,6 +21,7 @@ from sglang.srt.utils.device import (
 from .flashinfer_support import flashinfer_bi_supported
 
 _is_npu = is_npu()
+_is_mlu = is_mlu()
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 if _is_npu:
@@ -1610,29 +1611,26 @@ def enable_batch_invariant_mode(enable_bmm: bool = True):
     if _batch_invariant_MODE:
         return
 
+    if _is_mlu:
+        # On MLU (torch_mlu >= 1.36.0 / torch 2.14.1), rely exclusively on
+        # native CNNL/BANG batch-invariant ops (mm, matmul, addmm, linear,
+        # softmax, log_softmax, F.rms_norm, F.layer_norm) via
+        # torch.mlu.enable_batch_invariant_mode() without ATen Triton swaps.
+        # bmm is intentionally not overridden on MLU yet.
+        from sglang.srt.hardware_backend.mlu.batch_invariant_ops import (
+            enable_mlu_batch_invariant_mode,
+        )
+
+        enable_mlu_batch_invariant_mode()
+        _batch_invariant_MODE = True
+        return
+
     dispatch_key = get_dispatch_device_backend()
 
     _batch_invariant_MODE = True
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
 
-    if not _is_npu:
-        # Register for detected device
-        _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl(
-            "aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key
-        )
-        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::rms_norm", _rms_norm_aten_compat, dispatch_key)
-        _batch_invariant_LIB.impl("aten::mm.dtype", _mm_dtype_compat, dispatch_key)
-
-        if enable_bmm:
-            _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, dispatch_key)
-            # Also monkeypatch torch.bmm directly as a fallback
-            _original_torch_bmm = torch.bmm
-            torch.bmm = bmm_batch_invariant
-    else:
+    if _is_npu:
         from sglang.srt.hardware_backend.npu.batch_invariant_ops.npu_batch_invariant_ops import (
             npu_add_rms_norm_batch_invariant,
             npu_fia_batch_invariant_get_max_workspace,
@@ -1663,10 +1661,33 @@ def enable_batch_invariant_mode(enable_bmm: bool = True):
             npu_fia_batch_invariant_get_max_workspace
         )
         torch_npu.npu_add_rms_norm = npu_add_rms_norm_batch_invariant
+    else:
+        # Register for detected device
+        _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl(
+            "aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key
+        )
+        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl("aten::rms_norm", _rms_norm_aten_compat, dispatch_key)
+        _batch_invariant_LIB.impl("aten::mm.dtype", _mm_dtype_compat, dispatch_key)
+
+        if enable_bmm:
+            _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, dispatch_key)
+            # Also monkeypatch torch.bmm directly as a fallback
+            _original_torch_bmm = torch.bmm
+            torch.bmm = bmm_batch_invariant
 
 
 def disable_batch_invariant_mode():
     global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm
+    if _is_mlu and _batch_invariant_MODE:
+        from sglang.srt.hardware_backend.mlu.batch_invariant_ops import (
+            disable_mlu_batch_invariant_mode,
+        )
+
+        disable_mlu_batch_invariant_mode()
     if _batch_invariant_LIB is not None:
         _batch_invariant_LIB._destroy()
     if _original_torch_bmm is not None:
